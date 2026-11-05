@@ -112,7 +112,7 @@ from functools import lru_cache
 from typing import Any, Callable, Final, Literal, Mapping, Sequence, cast, final, overload
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
 from pangolin import dag, util
 from pangolin.util import PyTree
@@ -3412,6 +3412,10 @@ class RV(dag.Node):
     dunder attributes are not forwarded. The interface has no effect on the probabilistic
     interpretation of the DAG, and backend code should never need to inspect it.
 
+    Constant RVs can be converted to NumPy arrays with ``np.asarray(x)`` or
+    ``x.to_numpy()``. NumPy computations on these values return numerical arrays,
+    not graph nodes. Conversion of other RVs raises TypeError.
+
     Parameters
     ----------
     op
@@ -3528,8 +3532,38 @@ class RV(dag.Node):
         """Return the transpose selected by the interface."""
         return self.interface.transpose(self)
 
-    def __array__(self, *args: object, **kwargs: object) -> np.ndarray:
-        raise TypeError(f"Cannot convert {self!r} to a numpy array")
+    def to_numpy(self, dtype: DTypeLike = None, *, copy: bool | None = None) -> np.ndarray:
+        """Return the stored value of a Constant RV as a NumPy array.
+
+        Other Ops raise TypeError, including expressions with constant parents.
+        This method does not evaluate the graph.
+
+        Parameters
+        ----------
+        dtype
+            Optional output dtype.
+        copy
+            True always copies; None copies only when needed. False forbids copying
+            and raises ValueError if a dtype conversion requires it. Without a copy,
+            the returned array is read-only.
+
+        Examples
+        --------
+        >>> x = RV(Constant([1, 2, 3]))
+        >>> x.to_numpy()
+        array([1, 2, 3])
+        >>> np.asarray(x)
+        array([1, 2, 3])
+        >>> x.to_numpy().flags.writeable
+        False
+        """
+        if not isinstance(self.op, Constant):
+            raise TypeError("Cannot convert a non-Constant RV to a numpy array")
+        return np.array(self.op.value, dtype=dtype, copy=copy)
+
+    def __array__(self, dtype: DTypeLike = None, copy: bool | None = None) -> np.ndarray:
+        """Implement NumPy conversion through :meth:`to_numpy`."""
+        return self.to_numpy(dtype=dtype, copy=copy)
 
     @property
     def shape(self) -> Shape:
