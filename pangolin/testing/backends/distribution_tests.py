@@ -1,103 +1,14 @@
+from collections.abc import Callable
+
 from pangolin.ir import *
 import numpy as np
+from numpy.typing import ArrayLike
 import pytest
-import scipy.special
-import jax
-from scipy import stats
-import random
-from pangolin.testing.test_util import inf_until_match, ancestor_sample_until_match
+from pangolin.testing.test_util import ancestor_sample_until_match
 from .base import BackendTestBase
+from .distribution_cases import DistributionCase, cases
 
-
-def rands_from_ranges(ranges):
-    dims = np.random.choice([2, 5, 10])  # for matrices / vectors
-    out = []
-    for domain in ranges:
-        if domain == "real":
-            new = np.random.randn()
-        elif domain == "positive":
-            new = 0.1 + np.abs(np.random.randn())
-        elif domain == "vector":
-            new = np.random.randn(dims)
-        elif domain == "matrix":
-            new = np.random.randn(dims, dims)
-        elif domain == "positive-definite":
-            factor = np.random.randn(dims, dims)
-            new = factor @ factor.T
-        elif isinstance(domain, set):
-            new = random.choice(tuple(domain))
-        elif isinstance(domain, tuple):
-            lo, hi = domain
-            new = lo + np.random.rand() * (hi - lo)
-        elif domain == "simplex":
-            scores = np.random.randn(dims)
-            new = np.exp(scores - scipy.special.logsumexp(scores))
-        elif domain == "positive-vector":
-            new = 0.1 + np.abs(np.random.randn(dims))
-        else:
-            raise NotImplementedError()
-        out.append(new)
-    return out
-
-
-# compare to scipy, using scipy's bizarre parameterization choices
-
-testdata = [
-    (Normal, scipy.stats.norm, ["real", "positive"]),
-    (NormalPrec, lambda a, b: scipy.stats.norm(a, 1 / np.sqrt(b)), ["real", (0.1, 10.0)]),
-    (Lognormal, lambda a, b: scipy.stats.lognorm(s=b, scale=np.exp(a)), ["real", "positive"]),
-    (Cauchy, scipy.stats.cauchy, ["real", "positive"]),
-    (Bernoulli, scipy.stats.bernoulli, [(0, 1)]),
-    (BernoulliLogit, lambda a: scipy.stats.bernoulli(1 / (1 + np.exp(-a))), ["real"]),
-    (Beta, scipy.stats.beta, ["positive", "positive"]),
-    (Binomial, scipy.stats.binom, [{1, 2, 5, 10}, (0, 1)]),
-    (
-        Categorical,
-        lambda p: scipy.stats.rv_discrete(name="categorical", values=(np.arange(len(p)), p)),
-        ["simplex"],
-    ),
-    (Uniform, lambda a, b: scipy.stats.uniform(a, b - a), [(0, 0.75), (0.75, 1.5)]),
-    (BetaBinomial, scipy.stats.betabinom, [{1, 2, 5, 10}, "positive", "positive"]),
-    (Exponential, lambda inv_scale: scipy.stats.expon(scale=1 / inv_scale), ["positive"]),
-    (Gamma, lambda a, b: scipy.stats.gamma(a=a, loc=0, scale=1 / b), ["positive", "positive"]),
-    (Poisson, scipy.stats.poisson, ["positive"]),
-    (StudentT, scipy.stats.t, [{1.5, 2, 5}, "real", "positive"]),
-    (Dirichlet, scipy.stats.dirichlet, ["positive-vector"]),
-    (Multinomial, scipy.stats.multinomial, [{1, 2, 5, 10}, "simplex"]),
-    (MultiNormal, scipy.stats.multivariate_normal, ["vector", "positive-definite"]),
-    (Wishart, scipy.stats.wishart, [(10.1, 20.0), "positive-definite"]),
-]
-
-# Cauchy won't be tested since it has no mean
-
-
-def get_mean(scipy_rv):
-    if isinstance(scipy_rv, scipy.stats._multivariate.multivariate_normal_frozen):
-        # scipy is inconsistent about multivariate normal
-        # randomly has rv.mean instead of rv.mean() lolwhat
-        return scipy_rv.mean
-    elif hasattr(scipy_rv, "mean") and not np.any(np.isnan(scipy_rv.mean())):
-        return scipy_rv.mean()
-    else:
-        return None
-
-
-def get_std(scipy_rv):
-    if hasattr(scipy_rv, "std") and not np.any(np.isnan(scipy_rv.std())) and not np.any(np.isinf(scipy_rv.std())):
-        return scipy_rv.std()
-    else:
-        return None
-
-
-def get_cov(scipy_rv):
-    if isinstance(scipy_rv, scipy.stats._multivariate.multivariate_normal_frozen):
-        # scipy is inconsistent about multivariate normal
-        # randomly has rv.cov instead of rv.cov()
-        return scipy_rv.cov
-    if hasattr(scipy_rv, "cov") and not np.any(np.isnan(scipy_rv.cov())) and not np.any(np.isinf(scipy_rv.cov())):
-        return scipy_rv.cov()
-    else:
-        return None
+probabilities = (0.001, 0.01, 0.25, 0.5, 0.75, 0.99, 0.999)
 
 
 class DistributionTests(BackendTestBase):
@@ -105,72 +16,189 @@ class DistributionTests(BackendTestBase):
     Intended to be used as a mixin
     """
 
-    @pytest.mark.parametrize("pangolin_op, scipy_fun, ranges", testdata)
-    def test_random_op_sampling(self, pangolin_op, scipy_fun, ranges):
-        if pangolin_op in self._ops_without_sampling_support:
+    @pytest.mark.parametrize("case", cases)
+    def test_sampling(self, case: DistributionCase):
+        if type(case.op) in self._ops_without_sampling_support:
             pytest.skip("Skipping because backend does not support this")
 
-        for reps in range(1):
-            inputs = rands_from_ranges(ranges)
+        input_rvs = [RV(Constant(x)) for x in case.parents]
+        output_rv = RV(case.op, *input_rvs)
+        expected_mean = case.mean()
+        expected_std = case.std()
+        expected_cov = case.cov()
 
-            input_rvs = [RV(Constant(x)) for x in inputs]
-            output_rv = RV(pangolin_op(), *input_rvs)
+        def testfun(samps_list):
+            [samps] = samps_list
+            samps = np.array(samps, copy=True)  # cast from JAX or pytorch or whatever
 
-            scipy_rv = scipy_fun(*inputs)
+            match = True
 
-            expected_mean = get_mean(scipy_rv)
-            expected_std = get_std(scipy_rv)
-            expected_cov = get_cov(scipy_rv)
+            if expected_mean is not None:
+                empirical_mean = np.mean(samps, axis=0)
+                match &= np.all(
+                    np.abs(empirical_mean - expected_mean) / np.linalg.norm(expected_mean) < 0.05
+                )
 
-            def testfun(samps_list):
-                [samps] = samps_list
-                samps = np.array(samps, copy=True)  # cast from JAX or pytorch or whatever
+            if expected_std is not None:
+                empirical_std = np.std(samps, axis=0)
+                match &= np.all(np.abs(empirical_std - expected_std) / expected_std < 0.05)
 
-                match = True
+            if expected_cov is not None:
+                empirical_cov = np.cov(samps.T)
+                match &= np.all(
+                    np.abs(empirical_cov - expected_cov) / np.linalg.norm(expected_cov) < 0.05
+                )
 
-                if expected_mean is not None:
-                    empirical_mean = np.mean(samps, axis=0)
-                    match &= np.all(np.abs(empirical_mean - expected_mean) / np.linalg.norm(expected_mean) < 0.05)
+            return match
 
-                if expected_std is not None:
-                    empirical_std = np.std(samps, axis=0)
-                    match &= np.all(np.abs(empirical_std - expected_std) / expected_std < 0.05)
+        ancestor_sample_until_match(self.ancestor_sample_flat, [output_rv], testfun)
 
-                if expected_cov is not None:
-                    empirical_cov = np.cov(samps.T)
-                    match &= np.all(np.abs(empirical_cov - expected_cov) / np.linalg.norm(expected_cov) < 0.05)
+    def check_distribution_value(
+        self,
+        op: Op,
+        values: list[ArrayLike],
+        reference: Callable[..., ArrayLike],
+        perturbations: list[list[ArrayLike]] | None = None,
+    ):
+        """Check a value and, when supplied, VJP directions against the reference."""
+        # Backend rounding can move simplex points off support; perturb the original values.
+        reference_values = [np.asarray(v, dtype=float) for v in values]
+        cast_values = [np.asarray(self.cast(v)) for v in values]
+        output = RV(op, *[RV(Constant(v)) for v in cast_values])
+        [actual] = self.ancestor_sample_flat([output])
+        expected = np.asarray(reference(*cast_values))
+        assert np.shape(actual) == np.shape(expected) == output.shape
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-6, equal_nan=False)
 
-                return match
+        if not perturbations or VJP in self._ops_without_eval_support:
+            return
+        active = [i for i in range(len(values)) if any(np.any(d[i]) for d in perturbations)]
+        cast_values = [
+            np.asarray(self.cast(v.astype(float))) if i in active else v
+            for i, v in enumerate(cast_values)
+        ]
+        inputs = [RV(Constant(v)) for v in cast_values]
+        cotangent = RV(Constant(np.full(output.shape, -0.7)))
+        gradients = {}
+        for i in active:
+            vjp = VJP(op, i)
+            if vjp in self._ops_without_vjp_support:
+                continue
+            [gradient] = self.ancestor_sample_flat([RV(vjp, cotangent, *inputs)])
+            assert np.shape(gradient) == cast_values[i].shape
+            assert np.all(np.isfinite(gradient))
+            gradients[i] = np.asarray(gradient)
 
-            ancestor_sample_until_match(self.ancestor_sample_flat, [output_rv], testfun)
+        tolerance = max(2e-6, 400 * np.finfo(np.asarray(actual).dtype).eps)
+        for perturbation in perturbations:
+            direction = [np.asarray(d) for d in perturbation]
+            assert len(direction) == len(values)
+            assert all(d.shape == v.shape for d, v in zip(direction, cast_values, strict=True))
+            if any(np.any(direction[i]) and i not in gradients for i in active):
+                continue
+            h = 1e-5 * max(
+                [1.0]
+                + [
+                    float(np.max(np.abs(v)))
+                    for v, d in zip(reference_values, direction)
+                    if np.any(d)
+                ]
+            )
+            plus = [v + h * d for v, d in zip(reference_values, direction, strict=True)]
+            minus = [v - h * d for v, d in zip(reference_values, direction, strict=True)]
+            numerical = -0.7 * np.sum(np.asarray(reference(*plus)) - reference(*minus)) / (2 * h)
+            analytic = sum(np.sum(g * direction[i]) for i, g in gradients.items())
+            np.testing.assert_allclose(analytic, numerical, rtol=tolerance, atol=tolerance)
 
-    @pytest.mark.parametrize("pangolin_op, scipy_fun, ranges", testdata)
-    def test_random_op_log_prob(self, pangolin_op, scipy_fun, ranges):
-        if pangolin_op in self._ops_without_log_prob_support:
-            pytest.skip("Skipping because backend does not support this")
+    @pytest.mark.parametrize("case", cases)
+    def test_log_prob_op(self, case: DistributionCase):
+        if (
+            LogProb in self._ops_without_eval_support
+            or type(case.op) in self._ops_without_log_prob_support
+        ):
+            pytest.skip("Backend does not support this LogProb Op")
+        self.check_distribution_value(
+            LogProb(case.op),
+            [case.value, *case.parents],
+            case.log_prob,
+            [[np.zeros_like(case.value), *d] for d in case.perturbations]
+            + [[d, *[np.zeros_like(p) for p in case.parents]] for d in case.value_perturbations],
+        )
 
-        for reps in range(1):
-            inputs = rands_from_ranges(ranges)
+    @pytest.mark.parametrize("case", cases)
+    def test_ancestor_log_prob(self, case: DistributionCase):
+        if type(case.op) in self._ops_without_log_prob_support:
+            pytest.skip("Backend does not support this ancestor log probability")
+        value, *parents = [np.asarray(self.cast(v)) for v in [case.value, *case.parents]]
+        output = RV(case.op, *[RV(Constant(p)) for p in parents])
+        actual = self.ancestor_log_prob_flat([output], [self.cast(value)])
+        expected = np.asarray(case.log_prob(value, *parents))
+        assert np.shape(actual) == np.shape(expected) == ()
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-6, equal_nan=False)
 
-            input_rvs = [RV(Constant(x)) for x in inputs]
-            output_rv = RV(pangolin_op(), *input_rvs)
+    @pytest.mark.parametrize("case", cases)
+    def test_cdf_op(self, case: DistributionCase):
+        if CDF in self._ops_without_eval_support or type(case.op) in self._ops_without_cdf_support:
+            pytest.skip("Backend does not support this CDF")
+        if np.shape(case.value) != ():
+            pytest.skip("This test covers scalar distribution CDFs")
+        self.check_distribution_value(
+            CDF(case.op),
+            [case.value, *case.parents],
+            case.cdf,
+            [[np.zeros_like(case.value), *d] for d in case.perturbations]
+            + [[d, *[np.zeros_like(p) for p in case.parents]] for d in case.value_perturbations],
+        )
+        for p in probabilities:
+            self.check_distribution_value(CDF(case.op), [case.quantile(p), *case.parents], case.cdf)
 
-            scipy_rv = scipy_fun(*inputs)
+    @pytest.mark.parametrize("case", cases)
+    def test_quantile_op(self, case: DistributionCase):
+        if (
+            Quantile in self._ops_without_eval_support
+            or type(case.op) in self._ops_without_quantile_support
+        ):
+            pytest.skip("Backend does not support this quantile")
+        if np.shape(case.value) != ():
+            pytest.skip("Quantile requires a scalar distribution")
+        for p in (0.0, *probabilities, 1.0):
+            perturbations = None
+            if p == 0.5:
+                perturbations = [[0.0, *d] for d in case.perturbations] + [
+                    [1.0, *[np.zeros_like(v) for v in case.parents]]
+                ]
+            self.check_distribution_value(
+                Quantile(case.op),
+                [p, *case.parents],
+                case.quantile,
+                perturbations,
+            )
 
-            x = scipy_rv.rvs()
+    @pytest.mark.parametrize("case", cases)
+    def test_cdf_op_boundaries(self, case: DistributionCase):
+        if CDF in self._ops_without_eval_support or type(case.op) in self._ops_without_cdf_support:
+            pytest.skip("Backend does not support this CDF")
+        if np.shape(case.value) != ():
+            pytest.skip("This test covers scalar distribution CDFs")
+        values = []
+        for p, offset in [(0.0, -1.0), (1.0, 1.0)]:
+            bound = np.asarray(case.quantile(p))
+            if np.isfinite(bound):
+                values.extend([bound, bound + offset])
+        if not values:
+            pytest.skip("This distribution has no finite support boundary")
+        for value in values:
+            self.check_distribution_value(CDF(case.op), [value, *case.parents], case.cdf)
 
-            # special case because scipy stupidly returns a (1,dims) vector for dirichlet
-            if np.ndim(x) > 1 and x.shape[0] == 1:
-                x = x[0]
-
-            if hasattr(scipy_rv, "logpdf"):
-                log_prob_expected = scipy_rv.logpdf(x)
-            else:
-                log_prob_expected = scipy_rv.logpmf(x)
-
-            x_cast = self.cast(x)
-            log_prob = self.ancestor_log_prob_flat([output_rv], [x_cast])
-
-            print("LOG PROB", log_prob, log_prob_expected)
-
-            assert np.allclose(log_prob, log_prob_expected, atol=1e-3, rtol=1e-3)
+    @pytest.mark.parametrize("case", cases)
+    def test_discrete_cdf_op(self, case: DistributionCase):
+        if CDF in self._ops_without_eval_support or type(case.op) in self._ops_without_cdf_support:
+            pytest.skip("Backend does not support this CDF")
+        if not case.op.discrete or np.shape(case.value) != ():
+            pytest.skip("This test covers scalar discrete distribution CDFs")
+        for p in probabilities:
+            value = np.asarray(case.quantile(p))
+            for offset in (-0.5, 0.0, 0.5):
+                self.check_distribution_value(
+                    CDF(case.op), [value + offset, *case.parents], case.cdf
+                )

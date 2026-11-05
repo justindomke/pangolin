@@ -8,6 +8,8 @@ class InferenceTestBase:
 
     sample_flat: Callable
     cast = staticmethod(lambda x: x)
+    supports_discrete: bool = False
+    "Whether the sampler supports inference over unobserved discrete RVs."
     _ops_without_sampling_support: frozenset[type[ir.Op]] = frozenset()
     "A set of pangolin random op types that this backend cannot sample from. Corresponding tests will be skipped"
     _ops_without_log_prob_support: frozenset[type[ir.Op]] = frozenset()

@@ -1,6 +1,7 @@
 from .deterministic_tests import DeterministicTests
 from .distribution_tests import DistributionTests
 from .simple_posterior_tests import SimplePosteriorTests
+from .posterior_tests import PosteriorTests
 from .composite_tests import CompositeTests
 from .scan_tests import ScanTests
 from .vmap_tests import VmapTests
@@ -12,6 +13,7 @@ class InferenceTests(
     DeterministicTests,
     DistributionTests,
     SimplePosteriorTests,
+    PosteriorTests,
     CompositeTests,
     ScanTests,
     VmapTests,
@@ -32,6 +34,10 @@ class InferenceTests(
     cast
         Callback for converting values to the engine's array representation. Defaults to the
         identity function.
+    supports_discrete
+        Whether the sampler supports unobserved discrete RVs. Defaults to ``False``;
+        set to ``True`` to enable the discrete and mixed posterior tests. Observed
+        discrete RVs and deferred predictions do not require this flag.
     _ops_without_sampling_support
         Immutable set of random Op classes that the engine cannot sample. The corresponding
         primitive sampling tests are skipped.

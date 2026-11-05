@@ -17,7 +17,7 @@ class ScanTests(InferenceTestBase):
     """
 
     def test_repeated_exp(self):
-        length = 5
+        length = 4  # A fifth exponential overflows, obscuring the scan check.
 
         op = ir.Scan(ir.Exp(), length, in_axes=[])
         # out = get_numpyro_val(op, 0.1, is_observed=False)
@@ -38,7 +38,7 @@ class ScanTests(InferenceTestBase):
         assert np.allclose(expected, out[0])
 
     def test_repeated_exp_with_dummy(self):
-        length = 5
+        length = 4  # Keep the reference finite, as in test_repeated_exp.
 
         op = ir.Scan(ir.Exp(), length, in_axes=[])
         # out = get_numpyro_val(op, 0.1, is_observed=False)
