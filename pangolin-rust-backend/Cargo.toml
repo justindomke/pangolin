@@ -1,0 +1,16 @@
+[package]
+name = "pangolin-rust-backend"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_pangolin_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py312"] }
+rand = "0.9"
+rand_distr = "0.5"
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+statrs = { version = "0.18", default-features = false }
